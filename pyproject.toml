@@ -13,7 +13,7 @@ license-files = ["LICENSE"]
 authors = [{ name = "Serge Michaux" }]
 keywords = ["mcp", "waze", "model-context-protocol", "routing", "travel-time"]
 dependencies = [
-    "mcp>=1.2.0",
+    "mcp>=1.2.0,<2",
     "pywaze>=1.0.0",
 ]
 
