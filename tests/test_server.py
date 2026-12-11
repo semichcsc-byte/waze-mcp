@@ -151,25 +151,24 @@ async def test_http_initializes_on_configured_host_with_token(monkeypatch):
             "clientInfo": {"name": "test", "version": "1"},
         },
     }
-    async with app.router.lifespan_context(app):
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="https://mcp.example.test"
-        ) as client:
-            assert (await client.get("/health")).status_code == 200
-            assert (await client.post("/mcp", json=initialize)).status_code == 401
-            client.headers.update({
-                "Authorization": "Bearer test-token",
-                "Accept": "application/json, text/event-stream",
-            })
-            assert (await client.post(
-                "/mcp", json=initialize, headers={"Origin": "https://mcp.example.test"}
-            )).status_code == 200
-            assert (await client.post(
-                "/mcp", json=initialize, headers={"Host": "localhost:8000"}
-            )).status_code == 200
-            assert (await client.post(
-                "/mcp", json=initialize, headers={"Host": "other.example.test"}
-            )).status_code == 421
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://mcp.example.test"
+    ) as client:
+        assert (await client.get("/health")).status_code == 200
+        assert (await client.post("/mcp", json=initialize)).status_code == 401
+        client.headers.update({
+            "Authorization": "Bearer test-token",
+            "Accept": "application/json, text/event-stream",
+        })
+        assert (await client.post(
+            "/mcp", json=initialize, headers={"Origin": "https://mcp.example.test"}
+        )).status_code == 200
+        assert (await client.post(
+            "/mcp", json=initialize, headers={"Host": "localhost:8000"}
+        )).status_code == 200
+        assert (await client.post(
+            "/mcp", json=initialize, headers={"Host": "other.example.test"}
+        )).status_code == 421
 
 
 def test_http_remote_host_requires_token():
