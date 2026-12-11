@@ -30,7 +30,7 @@ from asyncio import TimerHandle
 from typing import Literal
 
 import httpx
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
@@ -41,7 +41,7 @@ from pywaze.route_calculator import WRCError
 # (including origin/destination coordinates) to stderr.
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
-mcp = FastMCP("waze")
+mcp = MCPServer("waze")
 
 Vehicle = Literal["car", "taxi", "motorcycle"]
 
@@ -300,7 +300,7 @@ def _build_http_app(
         raise ValueError("WAZE_MCP_ALLOWED_HOSTS requires a bearer token.")
 
     local_authorities = [entry for host in _LOCAL_HOSTS for entry in (host, f"{host}:*")]
-    mcp.settings.transport_security = TransportSecuritySettings(
+    transport_security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
         allowed_hosts=[*local_authorities, *allowed_hosts],
         allowed_origins=[
@@ -309,9 +309,9 @@ def _build_http_app(
         ],
     )
     app = (
-        mcp.streamable_http_app()
+        mcp.streamable_http_app(transport_security=transport_security)
         if transport == "streamable-http"
-        else mcp.sse_app()
+        else mcp.sse_app(transport_security=transport_security)
     )
 
     async def health(_request: Request) -> PlainTextResponse:
@@ -383,9 +383,6 @@ def main() -> None:
         for host in os.environ.get("WAZE_MCP_ALLOWED_HOSTS", "").split(",")
         if host.strip()
     )
-    mcp.settings.host = args.host
-    mcp.settings.port = args.port
-
     import uvicorn
 
     try:

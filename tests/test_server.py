@@ -6,10 +6,11 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 
 import httpx
 import pytest
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 from pywaze.route_calculator import CalcRoutesResponse, WRCError
 
 import server
@@ -139,7 +140,13 @@ async def test_cache_evicts_oldest_entry_at_capacity(monkeypatch):
 
 
 async def test_http_initializes_on_configured_host_with_token(monkeypatch):
-    monkeypatch.setattr(server, "mcp", FastMCP("test", json_response=True))
+    test_mcp = MCPServer("test")
+    monkeypatch.setattr(
+        test_mcp,
+        "streamable_http_app",
+        functools.partial(test_mcp.streamable_http_app, json_response=True),
+    )
+    monkeypatch.setattr(server, "mcp", test_mcp)
     app = server._build_http_app("streamable-http", "test-token", ("mcp.example.test",))
     initialize = {
         "jsonrpc": "2.0",
@@ -187,4 +194,4 @@ async def test_tools_registered_and_read_only():
     assert names == {"get_travel_time", "get_routes", "geocode_address"}
     for tool in tools:
         assert tool.annotations is not None
-        assert tool.annotations.readOnlyHint is True
+        assert tool.annotations.read_only_hint is True
