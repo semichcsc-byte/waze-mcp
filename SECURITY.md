@@ -15,8 +15,9 @@ that, open an issue **without** sensitive details and ask for a private channel.
 - **stdio** transport has no network surface — the MCP client launches it as a
   local subprocess.
 - **HTTP** transports (`--transport streamable-http|sse`) expose an endpoint that
-  is **unauthenticated by default**. To harden:
-  - keep it bound to `127.0.0.1` (the default), and/or
-  - set a bearer token via `--auth-token` or `WAZE_MCP_AUTH_TOKEN`, and/or
-  - place it behind a reverse proxy with TLS when exposing it beyond localhost.
+  is **unauthenticated by default** for local use. Keep the listener or published
+  Docker port on `127.0.0.1` unless a private proxy setup requires another bind.
+  For remote access, set `WAZE_MCP_AUTH_TOKEN`, list the exact public HTTP hosts
+  in `WAZE_MCP_ALLOWED_HOSTS`, and use a TLS reverse proxy that preserves the
+  `Host` header. Do not expose the backend port directly.
 - The `/health` endpoint is intentionally unauthenticated and returns only `ok`.

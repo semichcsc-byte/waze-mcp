@@ -1,8 +1,7 @@
 # Waze MCP server — container image (HTTP transport).
 #
 # Build:  docker build -t waze-mcp .
-# Run:    docker run -p 8000:8000 waze-mcp
-# Auth:   docker run -p 8000:8000 -e WAZE_MCP_AUTH_TOKEN=secret waze-mcp
+# Run:    see the README for the authenticated loopback example.
 #
 # The MCP endpoint is served at http://<host>:8000/mcp ; /health is unauthenticated.
 

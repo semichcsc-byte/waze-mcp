@@ -5,7 +5,11 @@
 
 from __future__ import annotations
 
+import asyncio
+
+import httpx
 import pytest
+from mcp.server.fastmcp import FastMCP
 from pywaze.route_calculator import CalcRoutesResponse, WRCError
 
 import server
@@ -43,8 +47,9 @@ class _FakeClient:
 
 @pytest.fixture(autouse=True)
 def _clear_cache():
-    server._cache.clear()
     yield
+    for expiry, _ in server._cache.values():
+        expiry.cancel()
     server._cache.clear()
 
 
@@ -73,11 +78,12 @@ async def test_get_travel_time_returns_best_route(monkeypatch):
     assert result.route_name == "A5"
 
 
-async def test_get_routes_caps_alternatives(monkeypatch):
-    fake = _patch(monkeypatch, routes=[_route(10, 5, "A1"), _route(12, 6, "A2")])
-    result = await server.get_routes("a", "b", alternatives=99)
-    assert len(result.routes) == 2
-    assert fake.last_kwargs["alternatives"] == 5  # capped before the request
+@pytest.mark.parametrize(("requested", "limit"), [(0, 1), (3, 3), (99, 5)])
+async def test_get_routes_caps_request_and_response(monkeypatch, requested, limit):
+    fake = _patch(monkeypatch, routes=[_route(10, 5, f"A{i}") for i in range(6)])
+    result = await server.get_routes("a", "b", alternatives=requested)
+    assert [r.route_name for r in result.routes] == [f"A{i}" for i in range(limit)]
+    assert fake.last_kwargs["alternatives"] == limit
 
 
 async def test_geocode_normalises_empty_bounds(monkeypatch):
@@ -111,6 +117,69 @@ async def test_results_are_cached(monkeypatch):
     await server.get_travel_time("a", "b", region="EU")
     await server.get_travel_time("a", "b", region="EU")
     assert fake.calls == 1  # second call served from cache
+
+
+async def test_cache_expires_without_another_request(monkeypatch):
+    monkeypatch.setattr(server, "CACHE_TTL", 0.01)
+    _patch(monkeypatch, routes=[_route(10, 5, "A1")])
+    await server.get_travel_time("a", "b")
+    assert server._cache
+    await asyncio.sleep(0.03)
+    assert not server._cache
+
+
+async def test_cache_evicts_oldest_entry_at_capacity(monkeypatch):
+    monkeypatch.setattr(server, "_CACHE_MAX_ENTRIES", 2)
+    fake = _patch(monkeypatch, routes=[_route(10, 5, "A1")])
+    for origin in ("a", "b", "c", "b"):
+        await server.get_travel_time(origin, "end")
+    assert fake.calls == 3
+    await server.get_travel_time("a", "end")
+    assert fake.calls == 4
+
+
+async def test_http_initializes_on_configured_host_with_token(monkeypatch):
+    monkeypatch.setattr(server, "mcp", FastMCP("test", json_response=True))
+    app = server._build_http_app("streamable-http", "test-token", ("mcp.example.test",))
+    initialize = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1"},
+        },
+    }
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://mcp.example.test"
+        ) as client:
+            assert (await client.get("/health")).status_code == 200
+            assert (await client.post("/mcp", json=initialize)).status_code == 401
+            client.headers.update({
+                "Authorization": "Bearer test-token",
+                "Accept": "application/json, text/event-stream",
+            })
+            assert (await client.post(
+                "/mcp", json=initialize, headers={"Origin": "https://mcp.example.test"}
+            )).status_code == 200
+            assert (await client.post(
+                "/mcp", json=initialize, headers={"Host": "localhost:8000"}
+            )).status_code == 200
+            assert (await client.post(
+                "/mcp", json=initialize, headers={"Host": "other.example.test"}
+            )).status_code == 421
+
+
+def test_http_remote_host_requires_token():
+    with pytest.raises(ValueError, match="requires a bearer token"):
+        server._build_http_app("streamable-http", None, ("mcp.example.test",))
+
+
+def test_http_rejects_non_exact_allowed_host():
+    with pytest.raises(ValueError, match="exact hosts"):
+        server._build_http_app("streamable-http", "test-token", ("mcp.example.test:*",))
 
 
 async def test_tools_registered_and_read_only():

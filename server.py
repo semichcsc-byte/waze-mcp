@@ -14,20 +14,24 @@ Transports: stdio (default) or HTTP (``--transport streamable-http``/``sse``),
 the latter with optional bearer-token auth and a ``/health`` endpoint.
 
 Configuration via environment: WAZE_MCP_REGION, WAZE_MCP_TIMEOUT,
-WAZE_MCP_CACHE_TTL, WAZE_MCP_AUTH_TOKEN, WAZE_MCP_TRANSPORT/HOST/PORT.
+WAZE_MCP_CACHE_TTL, WAZE_MCP_AUTH_TOKEN, WAZE_MCP_ALLOWED_HOSTS,
+WAZE_MCP_TRANSPORT/HOST/PORT.
 """
 
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hmac
 import logging
 import os
-import time
+import re
+from asyncio import TimerHandle
 from typing import Literal
 
 import httpx
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 from pywaze import route_calculator
@@ -56,6 +60,9 @@ REQUEST_TIMEOUT = float(os.environ.get("WAZE_MCP_TIMEOUT", "60"))
 # Cache identical lookups for this many seconds (0 disables). Spares Waze's
 # unofficial endpoints when the same query repeats.
 CACHE_TTL = float(os.environ.get("WAZE_MCP_CACHE_TTL", "60"))
+_CACHE_MAX_ENTRIES = 256
+_LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
+_HOST_AUTHORITY = re.compile(r"(?:[a-zA-Z0-9.-]+|\[[a-fA-F0-9:.]+\])(?::[0-9]{1,5})?")
 
 # Read-only + talks to an external service. Advertised so hosts can safely
 # auto-approve: the tools never mutate anything.
@@ -98,23 +105,33 @@ class WazeError(RuntimeError):
 
 
 # --- Tiny in-process TTL cache ---------------------------------------------
-_cache: dict[tuple, tuple[float, object]] = {}
+_cache: dict[tuple, tuple[TimerHandle, object]] = {}
 
 
 def _cache_get(key: tuple) -> object | None:
     hit = _cache.get(key)
     if hit is None:
         return None
-    stored_at, value = hit
-    if CACHE_TTL <= 0 or (time.monotonic() - stored_at) > CACHE_TTL:
-        _cache.pop(key, None)
+    expiry, value = hit
+    if expiry.when() <= asyncio.get_running_loop().time():
+        del _cache[key]
+        expiry.cancel()
         return None
     return value
 
 
 def _cache_set(key: tuple, value: object) -> None:
-    if CACHE_TTL > 0:
-        _cache[key] = (time.monotonic(), value)
+    if CACHE_TTL <= 0:
+        return
+    previous = _cache.pop(key, None)
+    if previous is not None:
+        previous[0].cancel()
+    if len(_cache) >= _CACHE_MAX_ENTRIES:
+        oldest = next(iter(_cache))
+        _cache.pop(oldest)[0].cancel()
+    loop = asyncio.get_running_loop()
+    expiry = loop.call_later(CACHE_TTL, _cache.pop, key, None)
+    _cache[key] = (expiry, value)
 
 
 def _normalize_region(region: str) -> str:
@@ -236,7 +253,7 @@ async def get_routes(
                 route_name=r.name,
                 street_names=r.street_names,
             )
-            for r in routes
+            for r in routes[:n_paths]
         ]
     )
     _cache_set(key, result)
@@ -267,7 +284,9 @@ async def geocode_address(address: str, region: str = DEFAULT_REGION) -> Geocode
     return result
 
 
-def _build_http_app(transport: str, token: str | None):
+def _build_http_app(
+    transport: str, token: str | None, allowed_hosts: tuple[str, ...] = ()
+):
     """Build the Starlette app for an HTTP transport, adding a ``/health``
     endpoint and (when ``token`` is set) bearer-token authentication."""
     from starlette.middleware.base import BaseHTTPMiddleware
@@ -275,6 +294,20 @@ def _build_http_app(transport: str, token: str | None):
     from starlette.responses import JSONResponse, PlainTextResponse
     from starlette.routing import Route
 
+    if any(not _HOST_AUTHORITY.fullmatch(host) for host in allowed_hosts):
+        raise ValueError("WAZE_MCP_ALLOWED_HOSTS must contain exact hosts with optional ports.")
+    if allowed_hosts and not token:
+        raise ValueError("WAZE_MCP_ALLOWED_HOSTS requires a bearer token.")
+
+    local_authorities = [entry for host in _LOCAL_HOSTS for entry in (host, f"{host}:*")]
+    mcp.settings.transport_security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=[*local_authorities, *allowed_hosts],
+        allowed_origins=[
+            *(f"http://{authority}" for authority in local_authorities),
+            *(f"https://{host}" for host in allowed_hosts),
+        ],
+    )
     app = (
         mcp.streamable_http_app()
         if transport == "streamable-http"
@@ -345,12 +378,20 @@ def main() -> None:
         return
 
     token = args.auth_token or os.environ.get("WAZE_MCP_AUTH_TOKEN")
+    allowed_hosts = tuple(
+        host.strip()
+        for host in os.environ.get("WAZE_MCP_ALLOWED_HOSTS", "").split(",")
+        if host.strip()
+    )
     mcp.settings.host = args.host
     mcp.settings.port = args.port
 
     import uvicorn
 
-    app = _build_http_app(args.transport, token)
+    try:
+        app = _build_http_app(args.transport, token, allowed_hosts)
+    except ValueError as exc:
+        parser.error(str(exc))
     uvicorn.run(app, host=args.host, port=args.port)
 
 
